@@ -1,4 +1,4 @@
-"""Windows-safe atomic JSON queue & scheduled session consolidation tracker."""
+"""Cross-platform atomic JSON/SQLite/Markdown consolidation queue with 3-layer recursion guards."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import re
+import sqlite3
 import sys
 import time
 from datetime import datetime, timezone
@@ -18,11 +19,13 @@ ALLOWED_STOP_REASONS = {"NO_TOOL_CALL", "MAX_INVOCATIONS"}
 
 _TOKEN_PREFIXES = "|".join(
     [
+        "xai" + "-",
         "sk" + "-",
         "ghp" + "_",
         "github" + "_pat_",
         "gho" + "_",
         "x" + "oxb-",
+        "x" + "oxp-",
         "AI" + "za",
     ]
 )
@@ -45,8 +48,21 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _normalize_path(raw: str | Path) -> str:
+    """Normalize a local filesystem path cleanly across Linux, macOS, and Windows."""
+    s = str(raw).strip()
+    if not s:
+        return ""
+    return str(Path(os.path.expandvars(os.path.expanduser(s))))
+
+
+def _to_portable_posix(raw: str | Path) -> str:
+    """Render a path with forward slashes for portable Markdown/SQLite artifacts."""
+    return str(raw).replace("\\", "/")
+
+
 def scrub_secrets(text: str) -> str:
-    """Redact common token/secret patterns before persisting digests."""
+    """Redact common token/secret patterns (xai-, sk-, ghp_, Bearer, etc.) before persisting."""
     out = text
     for pat, repl in _SECRET_PATTERNS:
         out = pat.sub(repl, out)
@@ -85,34 +101,90 @@ def _append_jsonl(path: Path, record: dict[str, Any]) -> None:
 
 
 def _queue_paths(config: StewardConfig) -> tuple[Path, Path]:
-    state_dir = Path(config.state_dir)
+    state_dir = Path(_normalize_path(config.state_dir))
     return state_dir / "dream_queue.json", state_dir / "dream_history.jsonl"
+
+
+def _sqlite_path(config: StewardConfig) -> Path:
+    if config.queue_sqlite_path:
+        return Path(_normalize_path(config.queue_sqlite_path))
+    return Path(_normalize_path(config.state_dir)) / "dream_state.sqlite3"
+
+
+def _effective_recursion_tags(config: StewardConfig) -> list[str]:
+    tags: list[str] = []
+    for t in [config.session_tag, *config.anti_recursion_tags]:
+        cleaned = str(t).strip()
+        if cleaned and cleaned not in tags:
+            tags.append(cleaned)
+    return tags
 
 
 def _load_queue(queue_file: Path) -> dict[str, Any]:
     if not queue_file.is_file():
-        return {"version": 1, "items": {}}
+        return {"version": 2, "items": {}}
     try:
         data = json.loads(queue_file.read_text(encoding="utf-8"))
         if isinstance(data, dict) and isinstance(data.get("items"), dict):
             return data
     except Exception:
         pass
-    return {"version": 1, "items": {}}
+    return {"version": 2, "items": {}}
 
 
-def _inspect_transcript_meta(
-    transcript_path: str, session_tag: str, head_scan_bytes: int
-) -> tuple[bool, bool, int]:
-    """Return (is_dream_tagged, has_user_explicit, line_count)."""
-    with open(transcript_path, "rb") as fb:
+def check_recursion_guard(
+    transcript_path: str | Path,
+    last_user: str = "",
+    session_tags: list[str] | None = None,
+    head_scan_bytes: int = 8192,
+) -> dict[str, Any]:
+    """Run the 3-layer anti-recursion guard on a transcript and payload.
+
+    Layer 1: Trigger payload ``last_user`` contains any consolidation tag.
+    Layer 2: Raw head bytes (``head_scan_bytes``) of the transcript file contain a tag.
+    Layer 3: First 5 structured JSONL records contain a tag in content or
+             metadata markers (``origin == "steward_dream"`` / ``is_consolidation_session``).
+    """
+    tags = [t for t in (session_tags or ["[STEWARD_CONSOLIDATION_SESSION]"]) if t]
+
+    # Layer 1: Payload input check
+    for tag in tags:
+        if tag in last_user:
+            return {
+                "is_dream": True,
+                "blocked_layer": "layer1_payload",
+                "matched_tag": tag,
+                "has_user_explicit": False,
+                "line_count": 0,
+            }
+
+    tpath = Path(transcript_path)
+    if not tpath.is_file():
+        return {
+            "is_dream": False,
+            "blocked_layer": None,
+            "matched_tag": None,
+            "has_user_explicit": False,
+            "line_count": 0,
+        }
+
+    # Layer 2: Fast raw binary head scan
+    with tpath.open("rb") as fb:
         head_text = fb.read(head_scan_bytes).decode("utf-8", errors="replace")
-    if session_tag in head_text:
-        return True, False, 0
+    for tag in tags:
+        if tag in head_text:
+            return {
+                "is_dream": True,
+                "blocked_layer": "layer2_head_bytes",
+                "matched_tag": tag,
+                "has_user_explicit": False,
+                "line_count": 0,
+            }
 
+    # Layer 3: Structured JSONL inspection (early records + metadata markers)
     has_user_explicit = False
     line_count = 0
-    with open(transcript_path, "r", encoding="utf-8", errors="replace") as f:
+    with tpath.open("r", encoding="utf-8", errors="replace") as f:
         for raw in f:
             raw_s = raw.strip()
             if not raw_s:
@@ -122,12 +194,58 @@ def _inspect_transcript_meta(
                 rec = json.loads(raw_s)
             except Exception:
                 continue
-            content = rec.get("content", "")
-            if isinstance(content, str) and session_tag in content and line_count <= 5:
-                return True, False, line_count
+            if not isinstance(rec, dict):
+                continue
+            if line_count <= 5:
+                content = rec.get("content", "")
+                if isinstance(content, str):
+                    for tag in tags:
+                        if tag in content:
+                            return {
+                                "is_dream": True,
+                                "blocked_layer": "layer3_jsonl_record",
+                                "matched_tag": tag,
+                                "has_user_explicit": False,
+                                "line_count": line_count,
+                            }
+                meta = rec.get("metadata")
+                if rec.get("is_consolidation_session") is True or (
+                    isinstance(meta, dict)
+                    and (
+                        meta.get("origin") == "steward_dream"
+                        or meta.get("is_consolidation_session") is True
+                    )
+                ):
+                    return {
+                        "is_dream": True,
+                        "blocked_layer": "layer3_metadata",
+                        "matched_tag": "metadata.origin=steward_dream",
+                        "has_user_explicit": False,
+                        "line_count": line_count,
+                    }
             if rec.get("source") == "USER_EXPLICIT":
                 has_user_explicit = True
-    return False, has_user_explicit, line_count
+
+    return {
+        "is_dream": False,
+        "blocked_layer": None,
+        "matched_tag": None,
+        "has_user_explicit": has_user_explicit,
+        "line_count": line_count,
+    }
+
+
+def _inspect_transcript_meta(
+    transcript_path: str, session_tag: str, head_scan_bytes: int
+) -> tuple[bool, bool, int]:
+    """Return (is_dream_tagged, has_user_explicit, line_count)."""
+    res = check_recursion_guard(
+        transcript_path=transcript_path,
+        last_user="",
+        session_tags=[session_tag],
+        head_scan_bytes=head_scan_bytes,
+    )
+    return bool(res["is_dream"]), bool(res["has_user_explicit"]), int(res["line_count"])
 
 
 def _extract_user_request_text(content: str) -> str:
@@ -137,35 +255,62 @@ def _extract_user_request_text(content: str) -> str:
 
 
 def _extract_delta_digest(
-    transcript_path: str, from_line: int, max_chars: int
-) -> tuple[int, str]:
-    """Extract concise USER_INPUT and PLANNER_RESPONSE delta lines from from_line."""
+    transcript_path: str | Path,
+    from_line: int,
+    max_chars: int,
+    from_offset: int | None = None,
+) -> tuple[int, str, int]:
+    """Extract concise USER_INPUT and PLANNER_RESPONSE delta lines.
+
+    Supports both line-index cursors and byte-offset incremental cursors.
+    Returns ``(total_lines, digest_text, end_byte_offset)``.
+    """
+    tpath = Path(transcript_path)
+    file_size = tpath.stat().st_size
     lines_out: list[str] = []
-    total_lines = 0
-    with open(transcript_path, "r", encoding="utf-8", errors="replace") as f:
-        for raw in f:
-            raw_s = raw.strip()
-            if not raw_s:
-                continue
-            idx = total_lines
-            total_lines += 1
-            if idx < from_line:
-                continue
-            try:
-                rec = json.loads(raw_s)
-            except Exception:
-                continue
-            rtype = rec.get("type")
-            content = rec.get("content")
-            if not isinstance(content, str) or not content.strip():
-                continue
-            if rtype == "USER_INPUT" and rec.get("source") == "USER_EXPLICIT":
-                lines_out.append(f"[USER L{idx}] {_extract_user_request_text(content)}")
-            elif rtype == "PLANNER_RESPONSE" and rec.get("source") == "MODEL":
-                cleaned = scrub_secrets(re.sub(r"\s+", " ", content).strip())
-                if len(cleaned) > 600:
-                    cleaned = cleaned[:600] + "..."
-                lines_out.append(f"[AGENT L{idx}] {cleaned}")
+
+    use_byte_cursor = from_offset is not None and 0 < from_offset <= file_size
+    start_line = from_line if use_byte_cursor else 0
+    if from_offset is not None and from_offset > file_size:
+        # Transcript rotated or truncated: reset safely from byte 0
+        from_line = 0
+        from_offset = 0
+        use_byte_cursor = False
+
+    if use_byte_cursor and from_offset is not None:
+        line_idx = start_line
+        with tpath.open("rb") as fb:
+            fb.seek(from_offset)
+            for raw_b in fb:
+                raw_s = raw_b.decode("utf-8", errors="replace").strip()
+                if not raw_s:
+                    continue
+                idx = line_idx
+                line_idx += 1
+                try:
+                    rec = json.loads(raw_s)
+                except Exception:
+                    continue
+                _append_digest_line(rec, idx, lines_out)
+            end_offset = fb.tell()
+        total_lines = line_idx
+    else:
+        total_lines = 0
+        with tpath.open("rb") as fb:
+            for raw_b in fb:
+                raw_s = raw_b.decode("utf-8", errors="replace").strip()
+                if not raw_s:
+                    continue
+                idx = total_lines
+                total_lines += 1
+                if idx < from_line:
+                    continue
+                try:
+                    rec = json.loads(raw_s)
+                except Exception:
+                    continue
+                _append_digest_line(rec, idx, lines_out)
+            end_offset = fb.tell()
 
     digest = "\n".join(lines_out)
     if len(digest) > max_chars:
@@ -173,7 +318,23 @@ def _extract_delta_digest(
         nl = digest.find("\n")
         if nl != -1 and nl < len(digest) - 1:
             digest = "...(earlier turns omitted)...\n" + digest[nl + 1 :]
-    return total_lines, digest
+    return total_lines, digest, end_offset
+
+
+def _append_digest_line(rec: Any, idx: int, lines_out: list[str]) -> None:
+    if not isinstance(rec, dict):
+        return
+    rtype = rec.get("type")
+    content = rec.get("content")
+    if not isinstance(content, str) or not content.strip():
+        return
+    if rtype == "USER_INPUT" and rec.get("source") == "USER_EXPLICIT":
+        lines_out.append(f"[USER L{idx}] {_extract_user_request_text(content)}")
+    elif rtype == "PLANNER_RESPONSE" and rec.get("source") == "MODEL":
+        cleaned = scrub_secrets(re.sub(r"\s+", " ", content).strip())
+        if len(cleaned) > 600:
+            cleaned = cleaned[:600] + "..."
+        lines_out.append(f"[AGENT L{idx}] {cleaned}")
 
 
 def enqueue_payload(payload: dict[str, Any], config: StewardConfig | None = None) -> bool:
@@ -181,11 +342,11 @@ def enqueue_payload(payload: dict[str, Any], config: StewardConfig | None = None
     cfg = config or load_config()
     queue_file, _ = _queue_paths(cfg)
     cid = str(payload.get("conversationId") or "").strip()
-    tpath = str(payload.get("transcriptPath") or "").strip()
+    tpath = _normalize_path(payload.get("transcriptPath") or "")
     last_user = str(payload.get("lastUserInput") or "")
     reason = str(payload.get("terminationReason") or "").strip()
 
-    if not cid or not tpath or cfg.session_tag in last_user:
+    if not cid or not tpath:
         return False
     if not os.path.isfile(tpath):
         return False
@@ -195,31 +356,45 @@ def enqueue_payload(payload: dict[str, Any], config: StewardConfig | None = None
     live_size = os.path.getsize(tpath)
     queue = _load_queue(queue_file)
     existing = queue["items"].get(cid, {})
-    processed_size = int(existing.get("processedSize") or 0)
-    if live_size <= processed_size + cfg.min_delta_bytes:
+    processed_offset = int(
+        existing.get("processedOffset", existing.get("processedSize") or 0)
+    )
+    last_processed_line = int(existing.get("lastProcessedLine") or 0)
+
+    # Handle log truncation / rotation gracefully
+    if live_size < processed_offset:
+        processed_offset = 0
+        last_processed_line = 0
+
+    if live_size <= processed_offset + cfg.min_delta_bytes:
         return False
 
-    is_dream, has_user_explicit, line_count = _inspect_transcript_meta(
-        tpath, cfg.session_tag, cfg.head_scan_bytes
+    guard = check_recursion_guard(
+        transcript_path=tpath,
+        last_user=last_user,
+        session_tags=_effective_recursion_tags(cfg),
+        head_scan_bytes=cfg.head_scan_bytes,
     )
-    if is_dream or not has_user_explicit:
+    if guard["is_dream"] or not guard["has_user_explicit"]:
         return False
 
     entry = {
         "conversationId": cid,
         "transcriptPath": tpath,
-        "artifactDirectoryPath": str(payload.get("artifactDirectoryPath") or ""),
-        "cwd": str(payload.get("cwd") or ""),
+        "artifactDirectoryPath": _normalize_path(payload.get("artifactDirectoryPath") or ""),
+        "cwd": _normalize_path(payload.get("cwd") or ""),
         "status": "pending",
-        "processedSize": processed_size,
-        "lastProcessedLine": int(existing.get("lastProcessedLine") or 0),
+        "processedSize": processed_offset,
+        "processedOffset": processed_offset,
+        "lastProcessedLine": last_processed_line,
         "observedSize": live_size,
-        "observedLines": line_count,
+        "observedLines": int(guard["line_count"]),
         "terminationReason": reason,
         "lastUserPreview": scrub_secrets(last_user.strip())[:160],
         "lastEnqueuedAt": _utc_now(),
         "lastDreamedAt": existing.get("lastDreamedAt"),
     }
+    queue["version"] = 2
     queue["items"][cid] = entry
     queue["updatedAt"] = _utc_now()
     atomic_write_json(queue_file, queue)
@@ -227,39 +402,46 @@ def enqueue_payload(payload: dict[str, Any], config: StewardConfig | None = None
 
 
 def list_pending(max_chars: int = 12000, config: StewardConfig | None = None) -> dict[str, Any]:
-    """Return pending conversations with live byte delta and scrubbed turn digest."""
+    """Return pending conversations with live byte-offset delta and scrubbed turn digest."""
     cfg = config or load_config()
     queue_file, _ = _queue_paths(cfg)
     queue = _load_queue(queue_file)
-    pending_entries: list[tuple[str, dict[str, Any], int]] = []
+    pending_entries: list[tuple[str, dict[str, Any], int, int, int]] = []
     for cid, entry in queue.get("items", {}).items():
         if entry.get("status") != "pending":
             continue
-        tpath = entry.get("transcriptPath", "")
+        tpath = _normalize_path(entry.get("transcriptPath", ""))
         if not tpath or not os.path.isfile(tpath):
             continue
         live_size = os.path.getsize(tpath)
-        proc_size = int(entry.get("processedSize") or 0)
-        if live_size <= proc_size + cfg.min_delta_bytes:
+        proc_offset = int(entry.get("processedOffset", entry.get("processedSize") or 0))
+        from_line = int(entry.get("lastProcessedLine") or 0)
+        if live_size < proc_offset:
+            proc_offset = 0
+            from_line = 0
+        if live_size <= proc_offset + cfg.min_delta_bytes:
             continue
-        pending_entries.append((cid, entry, live_size))
+        pending_entries.append((cid, entry, live_size, proc_offset, from_line))
 
     if not pending_entries:
         return {"pending_count": 0, "items": []}
 
     per_item_chars = max(1200, max_chars // len(pending_entries))
     out_items: list[dict[str, Any]] = []
-    for cid, entry, live_size in pending_entries:
-        tpath = entry["transcriptPath"]
-        from_line = int(entry.get("lastProcessedLine") or 0)
-        to_line, digest = _extract_delta_digest(tpath, from_line, per_item_chars)
+    for cid, entry, live_size, proc_offset, from_line in pending_entries:
+        tpath = _normalize_path(entry["transcriptPath"])
+        to_line, digest, end_offset = _extract_delta_digest(
+            tpath, from_line, per_item_chars, from_offset=proc_offset
+        )
         out_items.append(
             {
                 "conversationId": cid,
                 "transcriptPath": tpath,
                 "fromLine": from_line,
                 "toLine": to_line,
-                "deltaBytes": live_size - int(entry.get("processedSize") or 0),
+                "fromOffset": proc_offset,
+                "toOffset": end_offset,
+                "deltaBytes": live_size - proc_offset,
                 "digest": digest,
             }
         )
@@ -272,7 +454,7 @@ def mark_done(
     skills: str = "",
     config: StewardConfig | None = None,
 ) -> dict[str, Any]:
-    """Mark a queued conversation processed up to its live size & line count."""
+    """Mark a queued conversation processed up to its live byte offset & line count."""
     cfg = config or load_config()
     queue_file, history_file = _queue_paths(cfg)
     queue = _load_queue(queue_file)
@@ -280,7 +462,7 @@ def mark_done(
     if not entry:
         return {"ok": False, "error": f"Unknown conversationId: {cid}"}
 
-    tpath = entry.get("transcriptPath", "")
+    tpath = _normalize_path(entry.get("transcriptPath", ""))
     live_size = (
         os.path.getsize(tpath)
         if tpath and os.path.isfile(tpath)
@@ -292,13 +474,16 @@ def mark_done(
             line_count = sum(1 for raw in f if raw.strip())
 
     prev_line = int(entry.get("lastProcessedLine") or 0)
+    prev_offset = int(entry.get("processedOffset", entry.get("processedSize") or 0))
     now = _utc_now()
     entry["processedSize"] = live_size
+    entry["processedOffset"] = live_size
     entry["lastProcessedLine"] = line_count
     entry["observedSize"] = live_size
     entry["observedLines"] = line_count
     entry["status"] = "done"
     entry["lastDreamedAt"] = now
+    queue["version"] = 2
     queue["updatedAt"] = now
     atomic_write_json(queue_file, queue)
 
@@ -309,12 +494,217 @@ def mark_done(
         "conversationId": cid,
         "fromLine": prev_line,
         "toLine": line_count,
+        "fromOffset": prev_offset,
+        "toOffset": live_size,
         "processedSize": live_size,
         "notes": notes_list,
         "skills": skills_list,
     }
     _append_jsonl(history_file, audit)
+    if cfg.queue_sqlite_path:
+        sync_queue_to_sqlite(cfg, db_path=cfg.queue_sqlite_path)
     return {"ok": True, **audit}
+
+
+def sync_queue_to_sqlite(
+    config: StewardConfig | None = None,
+    db_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Persist consolidation queue and audit history to a portable SQLite database."""
+    cfg = config or load_config()
+    queue_file, history_file = _queue_paths(cfg)
+    queue = _load_queue(queue_file)
+    target_db = Path(_normalize_path(db_path)) if db_path else _sqlite_path(cfg)
+    target_db.parent.mkdir(parents=True, exist_ok=True)
+
+    history_rows: list[dict[str, Any]] = []
+    if history_file.is_file():
+        for raw in history_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            s = raw.strip()
+            if not s:
+                continue
+            try:
+                rec = json.loads(s)
+                if isinstance(rec, dict):
+                    history_rows.append(rec)
+            except Exception:
+                continue
+
+    conn = sqlite3.connect(str(target_db))
+    try:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS conversations (
+                conversation_id TEXT PRIMARY KEY,
+                transcript_path TEXT NOT NULL,
+                status TEXT NOT NULL,
+                processed_offset INTEGER NOT NULL,
+                last_processed_line INTEGER NOT NULL,
+                observed_size INTEGER NOT NULL,
+                observed_lines INTEGER NOT NULL,
+                termination_reason TEXT,
+                last_user_preview TEXT,
+                last_enqueued_at TEXT,
+                last_dreamed_at TEXT
+            )
+            """
+        )
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS dream_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                timestamp TEXT NOT NULL,
+                conversation_id TEXT NOT NULL,
+                from_line INTEGER NOT NULL,
+                to_line INTEGER NOT NULL,
+                from_offset INTEGER NOT NULL,
+                to_offset INTEGER NOT NULL,
+                notes_json TEXT NOT NULL,
+                skills_json TEXT NOT NULL,
+                UNIQUE(timestamp, conversation_id, to_offset)
+            )
+            """
+        )
+
+        items = queue.get("items", {})
+        for cid, entry in items.items():
+            conn.execute(
+                """
+                INSERT INTO conversations (
+                    conversation_id, transcript_path, status,
+                    processed_offset, last_processed_line,
+                    observed_size, observed_lines,
+                    termination_reason, last_user_preview,
+                    last_enqueued_at, last_dreamed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(conversation_id) DO UPDATE SET
+                    transcript_path=excluded.transcript_path,
+                    status=excluded.status,
+                    processed_offset=excluded.processed_offset,
+                    last_processed_line=excluded.last_processed_line,
+                    observed_size=excluded.observed_size,
+                    observed_lines=excluded.observed_lines,
+                    termination_reason=excluded.termination_reason,
+                    last_user_preview=excluded.last_user_preview,
+                    last_enqueued_at=excluded.last_enqueued_at,
+                    last_dreamed_at=excluded.last_dreamed_at
+                """,
+                (
+                    cid,
+                    _to_portable_posix(entry.get("transcriptPath", "")),
+                    str(entry.get("status", "pending")),
+                    int(entry.get("processedOffset", entry.get("processedSize") or 0)),
+                    int(entry.get("lastProcessedLine") or 0),
+                    int(entry.get("observedSize") or 0),
+                    int(entry.get("observedLines") or 0),
+                    str(entry.get("terminationReason") or ""),
+                    scrub_secrets(str(entry.get("lastUserPreview") or "")),
+                    entry.get("lastEnqueuedAt"),
+                    entry.get("lastDreamedAt"),
+                ),
+            )
+
+        for row in history_rows:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO dream_history (
+                    timestamp, conversation_id, from_line, to_line,
+                    from_offset, to_offset, notes_json, skills_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(row.get("timestamp") or ""),
+                    str(row.get("conversationId") or ""),
+                    int(row.get("fromLine") or 0),
+                    int(row.get("toLine") or 0),
+                    int(row.get("fromOffset") or 0),
+                    int(row.get("toOffset", row.get("processedSize") or 0)),
+                    json.dumps(row.get("notes") or [], ensure_ascii=False),
+                    json.dumps(row.get("skills") or [], ensure_ascii=False),
+                ),
+            )
+        conn.commit()
+    finally:
+        conn.close()
+
+    return {
+        "ok": True,
+        "sqlite_path": str(target_db),
+        "conversations_synced": len(queue.get("items", {})),
+        "history_rows_synced": len(history_rows),
+    }
+
+
+def render_markdown_digest(
+    max_chars: int = 12000,
+    config: StewardConfig | None = None,
+    title: str | None = None,
+) -> str:
+    """Render pending consolidation deltas as harness-agnostic plain-text Markdown."""
+    cfg = config or load_config()
+    pending = list_pending(max_chars=max_chars, config=cfg)
+    now = _utc_now()
+    header = title or f"Nightly Memory Consolidation Digest ({now[:10]})"
+    lines = [
+        f"# {header}",
+        "",
+        f"- Generated: `{now}`",
+        f"- Pending conversations: `{pending['pending_count']}`",
+        f"- Anti-recursion tag: `{cfg.session_tag}`",
+        "",
+    ]
+    if not pending["items"]:
+        lines.append("_No actionable transcript deltas pending consolidation._")
+        return "\n".join(lines) + "\n"
+
+    for item in pending["items"]:
+        lines.extend(
+            [
+                f"## Conversation `{item['conversationId']}`",
+                "",
+                f"- Source: `{_to_portable_posix(item['transcriptPath'])}`",
+                f"- Byte cursor: `{item['fromOffset']}` -> `{item['toOffset']}` (+{item['deltaBytes']} bytes)",
+                f"- Line cursor: `{item['fromLine']}` -> `{item['toLine']}`",
+                "",
+                "```text",
+                scrub_secrets(item["digest"] or "(no user/agent turns in delta)"),
+                "```",
+                "",
+            ]
+        )
+    return "\n".join(lines)
+
+
+def export_markdown_digest(
+    out_path: str | Path,
+    max_chars: int = 12000,
+    config: StewardConfig | None = None,
+) -> dict[str, Any]:
+    """Write a portable Markdown consolidation digest atomically."""
+    target = Path(_normalize_path(out_path))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    md = render_markdown_digest(max_chars=max_chars, config=config)
+    tmp_path = Path(f"{target}.tmp.{os.getpid()}")
+    try:
+        tmp_path.write_text(md, encoding="utf-8", newline="\n")
+        os.replace(tmp_path, target)
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+    return {"ok": True, "markdown_path": str(target), "bytes": len(md.encode("utf-8"))}
+
+
+def export_consolidation_bundle(
+    markdown_path: str | Path,
+    sqlite_path: str | Path | None = None,
+    max_chars: int = 12000,
+    config: StewardConfig | None = None,
+) -> dict[str, Any]:
+    """Export both portable Markdown digest and SQLite state snapshot (zero harness lock-in)."""
+    cfg = config or load_config()
+    md_res = export_markdown_digest(markdown_path, max_chars=max_chars, config=cfg)
+    sql_res = sync_queue_to_sqlite(cfg, db_path=sqlite_path)
+    return {"ok": True, "markdown": md_res, "sqlite": sql_res}
 
 
 def get_status(config: StewardConfig | None = None) -> dict[str, Any]:
@@ -343,6 +733,8 @@ def main(argv: list[str] | None = None) -> int:
     group.add_argument("--pending", action="store_true")
     group.add_argument("--mark-done", metavar="CONVERSATION_ID")
     group.add_argument("--status", action="store_true")
+    group.add_argument("--export-sqlite", metavar="DB_PATH", help="Sync queue & history to SQLite")
+    group.add_argument("--export-markdown", metavar="MD_PATH", help="Render portable Markdown digest")
     parser.add_argument("--max-chars", type=int, default=12000)
     parser.add_argument("--notes", default="")
     parser.add_argument("--skills", default="")
@@ -365,6 +757,14 @@ def main(argv: list[str] | None = None) -> int:
         res = mark_done(args.mark_done, args.notes, args.skills, cfg)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         return 0 if res.get("ok") else 1
+    if args.export_sqlite:
+        res = sync_queue_to_sqlite(cfg, db_path=args.export_sqlite)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
+    if args.export_markdown:
+        res = export_markdown_digest(args.export_markdown, max_chars=args.max_chars, config=cfg)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        return 0
     print(json.dumps(get_status(cfg), ensure_ascii=False, indent=2))
     return 0
 

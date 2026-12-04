@@ -1,4 +1,4 @@
-# Example configuration for agent-steward-kit
+# Example configuration for agent-steward-kit v0.2.0
 # Point STEWARD_CONFIG=/path/to/steward.toml or pass --config steward.toml
 
 [vault]
@@ -20,7 +20,33 @@ protected_meta_files = ["KNOWLEDGE_INDEX.md", "AGENT_ONBOARDING.md", "TEAM_RULES
 [queue]
 state_dir = "./.steward_state"
 session_tag = "[STEWARD_CONSOLIDATION_SESSION]"
+anti_recursion_tags = [
+  "[STEWARD_CONSOLIDATION_SESSION]",
+  "[NIGHTLY_DREAM_SESSION]",
+  "[AUTOMATED_MEMORY_CONSOLIDATION]",
+]
 min_delta_bytes = 256
+sqlite_path = "./.steward_state/dream_state.sqlite3"
+
+[sentinel]
+lock_file = "./.steward_state/sentinel.lock"
+cursor_file = "./.steward_state/sentinel_cursor.json"
+stale_lock_seconds = 1800
+watch_paths = ["./inbox/*.md", "./logs/events.jsonl"]
+min_delta_bytes = 64
+sqlite_db = "./.steward_state/dream_state.sqlite3"
+sqlite_query = "SELECT COUNT(*) FROM conversations WHERE status = 'pending'"
+sqlite_min_value = 1
+
+[provider]
+# Hot-swappable OpenAI-compatible API endpoint (xai / grok / openai / custom)
+name = "xai"
+model = "grok-4"
+api_key_env = "XAI_API_KEY"
+timeout_seconds = 60
+# Hot-swappable CLI coding harness (grok-build / codex / claude / custom)
+harness = "grok-build"
+harness_timeout_seconds = 300
 
 [gc]
 ttl_days = 14

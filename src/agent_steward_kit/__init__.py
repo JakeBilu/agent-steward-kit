@@ -1,26 +1,90 @@
-"""Agent Steward Kit: deterministic hooks, atomic queues, vault sync, and anti-slop GC."""
+"""Agent Steward Kit: 0-token sentinels, xAI Grok adapters, atomic queues, vault sync, and GC."""
 
-from .atomic_queue import atomic_write_json, enqueue_payload, get_status, list_pending, mark_done
+from .atomic_queue import (
+    atomic_write_json,
+    check_recursion_guard,
+    enqueue_payload,
+    export_consolidation_bundle,
+    export_markdown_digest,
+    get_status,
+    list_pending,
+    mark_done,
+    render_markdown_digest,
+    scrub_secrets,
+    sync_queue_to_sqlite,
+)
 from .config import StewardConfig, load_config
 from .pre_tool_guard import evaluate_tool_call, extract_target_path
+from .providers import (
+    HARNESS_PRESETS,
+    PROVIDER_PRESETS,
+    XAI_DEFAULT_BASE_URL,
+    XAI_DEFAULT_MODEL,
+    XAI_FAST_CODE_MODEL,
+    HarnessAdapter,
+    HarnessConfig,
+    HarnessResult,
+    OpenAICompatibleClient,
+    ProviderConfig,
+    ProviderError,
+    ProviderResponse,
+)
+from .sentinel import (
+    FileDeltaGate,
+    GateResult,
+    ProcessLockGuard,
+    QueuePendingGate,
+    SentinelDecision,
+    SentinelRunner,
+    SqliteQueryGate,
+    build_runner_from_config,
+    render_schedule_config,
+)
 from .session_digest import build_session_payload
 from .slop_gc import run_gc
 from .vault_sync import atomic_write_vault, build_digest, find_vault_root
 
 __all__ = [
+    "HARNESS_PRESETS",
+    "PROVIDER_PRESETS",
+    "XAI_DEFAULT_BASE_URL",
+    "XAI_DEFAULT_MODEL",
+    "XAI_FAST_CODE_MODEL",
+    "FileDeltaGate",
+    "GateResult",
+    "HarnessAdapter",
+    "HarnessConfig",
+    "HarnessResult",
+    "OpenAICompatibleClient",
+    "ProcessLockGuard",
+    "ProviderConfig",
+    "ProviderError",
+    "ProviderResponse",
+    "QueuePendingGate",
+    "SentinelDecision",
+    "SentinelRunner",
+    "SqliteQueryGate",
     "StewardConfig",
     "atomic_write_json",
     "atomic_write_vault",
     "build_digest",
+    "build_runner_from_config",
     "build_session_payload",
+    "check_recursion_guard",
     "enqueue_payload",
     "evaluate_tool_call",
+    "export_consolidation_bundle",
+    "export_markdown_digest",
     "extract_target_path",
     "find_vault_root",
     "get_status",
     "list_pending",
     "load_config",
     "mark_done",
+    "render_markdown_digest",
+    "render_schedule_config",
     "run_gc",
+    "scrub_secrets",
+    "sync_queue_to_sqlite",
 ]
-__version__ = "0.1.0"
+__version__ = "0.2.0"

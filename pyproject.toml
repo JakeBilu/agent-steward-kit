@@ -4,13 +4,24 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-steward-kit"
-version = "0.1.0"
-description = "Zero-dependency config-driven agent steward toolkit: PreToolUse meta-file guard, SessionStart digest hook, atomic consolidation queue, SHA-256 vault sync, and deterministic anti-slop GC."
+version = "0.2.0"
+description = "Zero-dependency agent steward toolkit: 0-token deterministic sentinel, xAI Grok & CLI harness adapters, portable Markdown/SQLite consolidation queue, PreToolUse guard, vault sync, and anti-slop GC."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
 authors = [{ name = "JakeBilu" }]
-keywords = ["ai-agents", "hooks", "obsidian", "garbage-collection", "atomic-io", "steward"]
+keywords = [
+  "ai-agents",
+  "grok",
+  "xai",
+  "coding-agent",
+  "mcp",
+  "agent-memory",
+  "sentinel",
+  "hooks",
+  "obsidian",
+  "atomic-io",
+]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Intended Audience :: Developers",
@@ -31,6 +42,8 @@ steward-queue = "agent_steward_kit.atomic_queue:main"
 steward-pretool-guard = "agent_steward_kit.pre_tool_guard:main"
 steward-session-start = "agent_steward_kit.session_digest:main"
 steward-vault = "agent_steward_kit.vault_sync:main"
+steward-sentinel = "agent_steward_kit.sentinel:main"
+steward-provider = "agent_steward_kit.providers:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

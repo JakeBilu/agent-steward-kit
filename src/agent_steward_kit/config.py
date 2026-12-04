@@ -40,8 +40,16 @@ class StewardConfig:
     # Queue / consolidation settings
     state_dir: str = "./.steward_state"
     session_tag: str = "[STEWARD_CONSOLIDATION_SESSION]"
+    anti_recursion_tags: list[str] = field(
+        default_factory=lambda: [
+            "[STEWARD_CONSOLIDATION_SESSION]",
+            "[NIGHTLY_DREAM_SESSION]",
+            "[AUTOMATED_MEMORY_CONSOLIDATION]",
+        ]
+    )
     min_delta_bytes: int = 256
     head_scan_bytes: int = 8192
+    queue_sqlite_path: str = ""
 
     # Garbage collector settings
     ttl_days: int = 14
@@ -57,6 +65,26 @@ class StewardConfig:
     # SessionStart digest settings
     digest_max_chars: int = 1750
     pending_items_file: str = ""
+
+    # 0-Token Sentinel settings
+    sentinel_lock_file: str = "./.steward_state/sentinel.lock"
+    sentinel_cursor_file: str = "./.steward_state/sentinel_cursor.json"
+    sentinel_stale_lock_seconds: float = 1800.0
+    sentinel_watch_paths: list[str] = field(default_factory=list)
+    sentinel_min_delta_bytes: int = 1
+    sentinel_sqlite_db: str = ""
+    sentinel_sqlite_query: str = ""
+    sentinel_sqlite_min_value: int = 1
+
+    # Hot-swappable provider & CLI harness settings
+    provider_name: str = "xai"
+    provider_model: str = "grok-4"
+    provider_base_url: str = ""
+    provider_api_key_env: str = "XAI_API_KEY"
+    provider_timeout_seconds: float = 60.0
+    harness_name: str = "grok-build"
+    harness_command: list[str] = field(default_factory=list)
+    harness_timeout_seconds: float = 300.0
 
 
 def _expand_path(raw: str) -> str:
@@ -118,8 +146,14 @@ def load_config(config_path: str | Path | None = None) -> StewardConfig:
             cfg.state_dir = _expand_path(str(queue["state_dir"]))
         if "session_tag" in queue:
             cfg.session_tag = str(queue["session_tag"])
+        if "anti_recursion_tags" in queue:
+            cfg.anti_recursion_tags = [str(x) for x in queue["anti_recursion_tags"]]
         if "min_delta_bytes" in queue:
             cfg.min_delta_bytes = int(queue["min_delta_bytes"])
+        if "head_scan_bytes" in queue:
+            cfg.head_scan_bytes = int(queue["head_scan_bytes"])
+        if "sqlite_path" in queue:
+            cfg.queue_sqlite_path = _expand_path(str(queue["sqlite_path"]))
 
     gc = data.get("gc", {})
     if isinstance(gc, dict):
@@ -148,5 +182,43 @@ def load_config(config_path: str | Path | None = None) -> StewardConfig:
             cfg.digest_max_chars = int(session["digest_max_chars"])
         if "pending_items_file" in session:
             cfg.pending_items_file = _expand_path(str(session["pending_items_file"]))
+
+    sentinel = data.get("sentinel", {})
+    if isinstance(sentinel, dict):
+        if "lock_file" in sentinel:
+            cfg.sentinel_lock_file = _expand_path(str(sentinel["lock_file"]))
+        if "cursor_file" in sentinel:
+            cfg.sentinel_cursor_file = _expand_path(str(sentinel["cursor_file"]))
+        if "stale_lock_seconds" in sentinel:
+            cfg.sentinel_stale_lock_seconds = float(sentinel["stale_lock_seconds"])
+        if "watch_paths" in sentinel:
+            cfg.sentinel_watch_paths = [_expand_path(str(x)) for x in sentinel["watch_paths"]]
+        if "min_delta_bytes" in sentinel:
+            cfg.sentinel_min_delta_bytes = int(sentinel["min_delta_bytes"])
+        if "sqlite_db" in sentinel:
+            cfg.sentinel_sqlite_db = _expand_path(str(sentinel["sqlite_db"]))
+        if "sqlite_query" in sentinel:
+            cfg.sentinel_sqlite_query = str(sentinel["sqlite_query"])
+        if "sqlite_min_value" in sentinel:
+            cfg.sentinel_sqlite_min_value = int(sentinel["sqlite_min_value"])
+
+    provider = data.get("provider", {})
+    if isinstance(provider, dict):
+        if "name" in provider:
+            cfg.provider_name = str(provider["name"])
+        if "model" in provider:
+            cfg.provider_model = str(provider["model"])
+        if "base_url" in provider:
+            cfg.provider_base_url = str(provider["base_url"])
+        if "api_key_env" in provider:
+            cfg.provider_api_key_env = str(provider["api_key_env"])
+        if "timeout_seconds" in provider:
+            cfg.provider_timeout_seconds = float(provider["timeout_seconds"])
+        if "harness" in provider:
+            cfg.harness_name = str(provider["harness"])
+        if "harness_command" in provider:
+            cfg.harness_command = [str(x) for x in provider["harness_command"]]
+        if "harness_timeout_seconds" in provider:
+            cfg.harness_timeout_seconds = float(provider["harness_timeout_seconds"])
 
     return cfg
